@@ -33,12 +33,16 @@ pub struct DataFormat {
     // deref, no hashing. The vec grows on-demand; real ULog writers allocate
     // msg_ids densely from 0.
     registered_messages: Vec<Option<(FlattenedFormat, MultiId, u64)>>,
+    // Estimated memory held by the flattened formats and their per-msg_id
+    // copies, checked against MAX_FLATTENED_FORMAT_COST.
+    cost: usize,
 }
 
 impl DataFormat {
-    fn new(flattened_format: HashMap<String, FlattenedFormat>) -> Self {
+    fn new(flattened_format: HashMap<String, FlattenedFormat>, cost: usize) -> Self {
         DataFormat {
             flattened_format,
+            cost,
             ..Default::default()
         }
     }
@@ -72,6 +76,8 @@ impl DataFormat {
                 ),
             ));
         }
+        // Each registration holds its own copy of the flattened format.
+        charge_format_cost(&mut self.cost, flattened_message.cost())?;
         self.registered_messages[idx] =
             Some((flattened_message.clone(), MultiId::new(multi_id), 0));
         Ok(())
@@ -115,6 +121,13 @@ pub struct LogParser<'c> {
 }
 
 const MAX_MESSAGE_SIZE: usize = 2 + 1 + (u16::MAX as usize);
+/// Upper bound on the estimated memory spent on flattened formats for one log,
+/// including the copy each AddLoggedMessage holds. A format expands to one
+/// entry per array element, so a few hundred bytes of definitions can otherwise
+/// ask for gigabytes. Real PX4 logs come to about 1 MB.
+const MAX_FLATTENED_FORMAT_COST: usize = 64 * 1024 * 1024;
+/// Upper bound on how deep formats may nest. PX4 topics nest two or three deep.
+const MAX_FORMAT_NESTING_DEPTH: usize = 32;
 const HEADER_BYTES: [u8; 7] = [85, 76, 111, 103, 1, 18, 53];
 
 impl<'c> LogParser<'c> {
@@ -290,7 +303,8 @@ impl<'c> LogParser<'c> {
             ));
         }
         if self.status == ParseStatus::InDefinitions {
-            self.flattened_format = DataFormat::new(flatten_format(&self.message_formats)?);
+            let (flattened_format, cost) = flatten_format(&self.message_formats)?;
+            self.flattened_format = DataFormat::new(flattened_format, cost);
             self.status = ParseStatus::InData;
         }
         Ok(())
@@ -402,6 +416,12 @@ impl<'c> LogParser<'c> {
             }
             model::MessageType::AddLoggedMessage => {
                 self.transition_to_data_section_if_necessary(msg.msg_type())?;
+                if msg.data.len() < 3 {
+                    return Err(UlogParseError::new(
+                        ParseErrorType::Other,
+                        "AddLoggedMessage too short",
+                    ));
+                }
                 let multi_id = msg.data[0];
                 let msg_id = unpack::as_u16_le(&msg.data[1..3]);
                 let message_name = std::str::from_utf8(&msg.data[3..]).map_err(|_| {
@@ -415,7 +435,19 @@ impl<'c> LogParser<'c> {
             }
             model::MessageType::Parameter => {
                 let log_stage = self.log_stage_for_parameter("parameter")?;
+                if msg.data.is_empty() {
+                    return Err(UlogParseError::new(
+                        ParseErrorType::Other,
+                        "parameter message too short",
+                    ));
+                }
                 let key_len = msg.data[0];
+                if msg.data.len() < 1 + key_len as usize {
+                    return Err(UlogParseError::new(
+                        ParseErrorType::Other,
+                        "parameter message key_len exceeds message size",
+                    ));
+                }
                 let value_bytes = &msg.data()[(1 + key_len as usize)..];
                 if value_bytes.len() != 4 {
                     return Err(UlogParseError::new(
@@ -795,10 +827,12 @@ impl MaybeRepeatedType {
         } else if split.len() == 2 && split[1].ends_with("]") {
             let should_be_number = &split[1][0..(split[1].len() - 1)];
             if let Ok(number) = should_be_number.parse::<i16>() {
-                return Ok(MaybeRepeatedType::Repeated(
-                    DataType::from_str(split[0]),
-                    number,
-                ));
+                if number >= 0 {
+                    return Ok(MaybeRepeatedType::Repeated(
+                        DataType::from_str(split[0]),
+                        number,
+                    ));
+                }
             }
         }
         Err(UlogParseError::new(
@@ -931,6 +965,17 @@ fn primitive_layout(data_type: &DataType) -> Option<(FlattenedFieldType, usize)>
     })
 }
 
+fn charge_format_cost(used: &mut usize, cost: usize) -> Result<(), UlogParseError> {
+    *used = used.saturating_add(cost);
+    if *used > MAX_FLATTENED_FORMAT_COST {
+        return Err(UlogParseError::new(
+            ParseErrorType::Other,
+            "Message formats are too large",
+        ));
+    }
+    Ok(())
+}
+
 fn flatten_data_type(
     data_type: &DataType,
     qualified_field_name: String,
@@ -938,7 +983,11 @@ fn flatten_data_type(
     message_formats: &HashMap<String, Vec<Field>>,
     already_added_messages: &mut HashSet<String>,
     list_to_append_to: &mut Vec<FlattenedField>,
+    cost: &mut usize,
 ) -> Result<usize, UlogParseError> {
+    // Charged for every element, including ones that add no field (an array of
+    // an empty format), so the work is bounded as well as the memory.
+    charge_format_cost(cost, FlattenedFormat::field_cost(&qualified_field_name))?;
     if let Some((field_type, size)) = primitive_layout(data_type) {
         list_to_append_to.push(FlattenedField {
             flattened_field_name: qualified_field_name,
@@ -954,6 +1003,7 @@ fn flatten_data_type(
             qualified_field_name + ".",
             already_added_messages,
             list_to_append_to,
+            cost,
         )?;
         already_added_messages.remove(message_name);
     }
@@ -974,7 +1024,13 @@ fn flatten_field(
     hierarchical_message_prefix: String,
     already_added_messages: &mut HashSet<String>,
     list_to_append_to: &mut Vec<FlattenedField>,
+    cost: &mut usize,
 ) -> Result<usize, UlogParseError> {
+    // Charged for every field as well: an array of length 0 has no elements.
+    charge_format_cost(
+        cost,
+        FlattenedFormat::field_cost(&field.field_name) + hierarchical_message_prefix.len(),
+    )?;
     match &field.field_type {
         MaybeRepeatedType::Repeated(dt, n) => {
             for i in 0..*n {
@@ -987,6 +1043,7 @@ fn flatten_field(
                     message_formats,
                     already_added_messages,
                     list_to_append_to,
+                    cost,
                 )?;
             }
         }
@@ -998,6 +1055,7 @@ fn flatten_field(
                 message_formats,
                 already_added_messages,
                 list_to_append_to,
+                cost,
             )?;
         }
     }
@@ -1011,6 +1069,7 @@ fn add_flattened_message(
     hierarchical_message_prefix: String,
     already_added_messages: &mut HashSet<String>,
     list_to_append_to: &mut Vec<FlattenedField>,
+    cost: &mut usize,
 ) -> Result<usize, UlogParseError> {
     if !already_added_messages.insert(message_name.to_string()) {
         return Err(UlogParseError::new(
@@ -1018,6 +1077,15 @@ fn add_flattened_message(
             &format!("Found circular reference to {}", message_name),
         ));
     }
+    // The set holds the formats currently being expanded, so its size is the
+    // nesting depth (and the recursion depth).
+    if already_added_messages.len() > MAX_FORMAT_NESTING_DEPTH {
+        return Err(UlogParseError::new(
+            ParseErrorType::Other,
+            &format!("Format {} is nested too deeply", message_name),
+        ));
+    }
+    charge_format_cost(cost, message_name.len())?;
 
     let mut padding_trash_vec = Vec::new();
     if let Some(fields) = message_formats.get(message_name) {
@@ -1042,6 +1110,7 @@ fn add_flattened_message(
                 hierarchical_message_prefix.to_string(),
                 already_added_messages,
                 append_to,
+                cost,
             )?;
         }
         Ok(offset)
@@ -1058,13 +1127,14 @@ fn add_flattened_message(
 
 fn flatten_format(
     message_formats: &HashMap<String, Vec<Field>>,
-) -> Result<HashMap<String, FlattenedFormat>, UlogParseError> {
+) -> Result<(HashMap<String, FlattenedFormat>, usize), UlogParseError> {
     // for each message_format:
     //   hashset to keep track of used messages (always initialized with the name of the expanding message)
     //   use recursive helper function to expand stuff, arguments: (offset, field_prefix = "", message_formats, mut list_to_append_to) -> offset
     //     which skips writing "_padding" fields at the end of the message if the prefix is empty.
 
     let mut result = HashMap::new();
+    let mut cost = 0;
     for field in message_formats {
         let mut already_added_messages = HashSet::<String>::new();
         let mut offset = 2; // for the msg_id
@@ -1077,6 +1147,7 @@ fn flatten_format(
             "".to_string(),
             &mut already_added_messages,
             &mut flattened_fields,
+            &mut cost,
         )?;
         let u16_offset = offset as u16;
         if u16_offset as usize != offset {
@@ -1091,7 +1162,7 @@ fn flatten_format(
         );
     }
 
-    Ok(result)
+    Ok((result, cost))
 }
 
 pub enum SimpleCallbackResult {

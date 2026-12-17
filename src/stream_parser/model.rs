@@ -301,6 +301,22 @@ impl FlattenedFormat {
     pub fn size(&self) -> u16 {
         self.size
     }
+
+    /// Rough estimate of the memory one flattened field takes: its entry in
+    /// the field list and in the name lookup map, each with a copy of the
+    /// qualified name.
+    pub(crate) fn field_cost(qualified_field_name: &str) -> usize {
+        128 + 3 * qualified_field_name.len()
+    }
+
+    /// Rough estimate of the memory this format takes, which is also what a
+    /// copy of it takes.
+    pub(crate) fn cost(&self) -> usize {
+        self.fields
+            .iter()
+            .map(|f| Self::field_cost(&f.flattened_field_name))
+            .sum()
+    }
 }
 
 /// A reusable decoder for one typed field at a fixed offset within a message.
